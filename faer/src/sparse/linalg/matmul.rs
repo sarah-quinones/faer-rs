@@ -153,7 +153,8 @@ pub fn sparse_sparse_matmul_numeric<
 			let c_values = unsafe {
 				&mut *UnsafeCell::raw_get(
 					(&c_values[c_symbolic.col_range(j)])
-						as *const [UnsafeCell<T>] as *const UnsafeCell<[T]>,
+						as *const [UnsafeCell<T>]
+						as *const UnsafeCell<[T]>,
 				)
 			};
 			for (i, c_i) in iter::zip(c_symbolic.row_idx_of_col(j), c_values) {
@@ -383,7 +384,8 @@ fn sparse_dense_csc_matmul<
 					for (ic, vc) in
 						iter::zip(idx_chunks.by_ref(), val_chunks.by_ref())
 					{
-						// SAFETY: `Idx<M, I>` guarantees each index is `< M == dst_j.len()`.
+						// SAFETY: `Idx<M, I>` guarantees each index is `< M ==
+						// dst_j.len()`.
 						unsafe {
 							*dst_j.get_unchecked_mut(ic[0].unbound().zx()) +=
 								Conj::apply(&vc[0]) * rhs_kj;
@@ -452,7 +454,7 @@ pub fn dense_sparse_matmul<T: ComplexField, LhsT: Conjugate<Canonical = T>>(
 }
 
 #[inline(always)]
-fn sparse_dot_slice_4way<
+fn sparse_dot_slice_seq<
 	'k,
 	I: Index,
 	T: ComplexField,
@@ -463,27 +465,22 @@ fn sparse_dot_slice_4way<
 	row_idx: &[Idx<'k, I>],
 	vals: &[RhsT],
 ) -> T {
-	let mut acc0 = zero::<T>();
-	let mut acc1 = zero::<T>();
-	let mut acc2 = zero::<T>();
-	let mut acc3 = zero::<T>();
-
+	let mut acc = zero::<T>();
 	let mut idx_chunks = row_idx.chunks_exact(4);
 	let mut val_chunks = vals.chunks_exact(4);
 	for (ic, vc) in iter::zip(idx_chunks.by_ref(), val_chunks.by_ref()) {
 		// SAFETY: `Idx<K, I>` guarantees each index is `< K == lhs_row.len()`.
 		unsafe {
-			acc0 += Conj::apply(lhs_row.get_unchecked(ic[0].unbound().zx()))
+			acc += Conj::apply(lhs_row.get_unchecked(ic[0].unbound().zx()))
 				* Conj::apply(&vc[0]);
-			acc1 += Conj::apply(lhs_row.get_unchecked(ic[1].unbound().zx()))
+			acc += Conj::apply(lhs_row.get_unchecked(ic[1].unbound().zx()))
 				* Conj::apply(&vc[1]);
-			acc2 += Conj::apply(lhs_row.get_unchecked(ic[2].unbound().zx()))
+			acc += Conj::apply(lhs_row.get_unchecked(ic[2].unbound().zx()))
 				* Conj::apply(&vc[2]);
-			acc3 += Conj::apply(lhs_row.get_unchecked(ic[3].unbound().zx()))
+			acc += Conj::apply(lhs_row.get_unchecked(ic[3].unbound().zx()))
 				* Conj::apply(&vc[3]);
 		}
 	}
-	let mut acc = (acc0 + acc1) + (acc2 + acc3);
 	for (&idx, rhs_kj) in
 		iter::zip(idx_chunks.remainder(), val_chunks.remainder())
 	{
@@ -544,7 +541,8 @@ fn dense_sparse_csc_matmul<
 				for (&idx, rhs_kj) in iter::zip(row_idx, vals) {
 					let k = idx.unbound().zx();
 					let ref r = Conj::apply(rhs_kj);
-					// SAFETY: `Idx<K, I>` guarantees `k < K == lhs{0..3}.len()`.
+					// SAFETY: `Idx<K, I>` guarantees `k < K ==
+					// lhs{0..3}.len()`.
 					unsafe {
 						acc0 += Conj::apply(lhs0.get_unchecked(k)) * r;
 						acc1 += Conj::apply(lhs1.get_unchecked(k)) * r;
@@ -569,11 +567,44 @@ fn dense_sparse_csc_matmul<
 			}
 			i_raw += 4;
 		}
-		while i_raw < m {
+		if i_raw + 2 <= m {
+			let i0 = M.idx(i_raw);
+			let i1 = M.idx(i_raw + 1);
+			let lhs0 = lhs.row(i0).try_as_row_major().unwrap().as_slice();
+			let lhs1 = lhs.row(i1).try_as_row_major().unwrap().as_slice();
+			for j in N.indices() {
+				let mut acc0 = zero::<T>();
+				let mut acc1 = zero::<T>();
+				let row_idx = rhs.row_idx_of_col_raw(j);
+				let vals = rhs.val_of_col(j);
+				for (&idx, rhs_kj) in iter::zip(row_idx, vals) {
+					let k = idx.unbound().zx();
+					let ref r = Conj::apply(rhs_kj);
+					// SAFETY: `Idx<K, I>` guarantees `k < K ==
+					// lhs{0..1}.len()`.
+					unsafe {
+						acc0 += Conj::apply(lhs0.get_unchecked(k)) * r;
+						acc1 += Conj::apply(lhs1.get_unchecked(k)) * r;
+					}
+				}
+				match beta {
+					Accum::Replace => {
+						dst[(i0, j)] = alpha * acc0;
+						dst[(i1, j)] = alpha * acc1;
+					},
+					Accum::Add => {
+						dst[(i0, j)] += alpha * acc0;
+						dst[(i1, j)] += alpha * acc1;
+					},
+				}
+			}
+			i_raw += 2;
+		}
+		if i_raw < m {
 			let i = M.idx(i_raw);
 			let lhs_row = lhs.row(i).try_as_row_major().unwrap().as_slice();
 			for j in N.indices() {
-				let acc = sparse_dot_slice_4way(
+				let acc = sparse_dot_slice_seq(
 					lhs_row,
 					rhs.row_idx_of_col_raw(j),
 					rhs.val_of_col(j),
@@ -583,10 +614,14 @@ fn dense_sparse_csc_matmul<
 					Accum::Add => dst[(i, j)] += alpha * acc,
 				}
 			}
-			i_raw += 1;
 		}
-	} else {
-		for i in M.indices() {
+	} else if lhs.row_stride() == 1 {
+		let mut i_raw = 0usize;
+		while i_raw + 4 <= m {
+			let i0 = M.idx(i_raw);
+			let i1 = M.idx(i_raw + 1);
+			let i2 = M.idx(i_raw + 2);
+			let i3 = M.idx(i_raw + 3);
 			for j in N.indices() {
 				let mut acc0 = zero::<T>();
 				let mut acc1 = zero::<T>();
@@ -594,33 +629,105 @@ fn dense_sparse_csc_matmul<
 				let mut acc3 = zero::<T>();
 				let row_idx = rhs.row_idx_of_col_raw(j);
 				let vals = rhs.val_of_col(j);
-				let mut idx_chunks = row_idx.chunks_exact(4);
-				let mut val_chunks = vals.chunks_exact(4);
-				for (ic, vc) in
-					iter::zip(idx_chunks.by_ref(), val_chunks.by_ref())
-				{
-					// SAFETY: `Idx<'_, I>` guarantees each index is in-bounds for `K`.
+				for (&idx, rhs_kj) in iter::zip(row_idx, vals) {
+					let depth = unsafe { K.unchecked_idx(idx.unbound().zx()) };
+					let col =
+						lhs.col(depth).try_as_col_major().unwrap().as_slice();
+					let ref r = Conj::apply(rhs_kj);
+					// SAFETY: `i_raw + 4 <= m == col.len()`.
 					unsafe {
-						acc0 += Conj::apply(
-							&lhs[(i, K.unchecked_idx(ic[0].unbound().zx()))],
-						) * Conj::apply(&vc[0]);
-						acc1 += Conj::apply(
-							&lhs[(i, K.unchecked_idx(ic[1].unbound().zx()))],
-						) * Conj::apply(&vc[1]);
-						acc2 += Conj::apply(
-							&lhs[(i, K.unchecked_idx(ic[2].unbound().zx()))],
-						) * Conj::apply(&vc[2]);
-						acc3 += Conj::apply(
-							&lhs[(i, K.unchecked_idx(ic[3].unbound().zx()))],
-						) * Conj::apply(&vc[3]);
+						acc0 += Conj::apply(col.get_unchecked(i_raw)) * r;
+						acc1 += Conj::apply(col.get_unchecked(i_raw + 1)) * r;
+						acc2 += Conj::apply(col.get_unchecked(i_raw + 2)) * r;
+						acc3 += Conj::apply(col.get_unchecked(i_raw + 3)) * r;
 					}
 				}
-				let mut acc = (acc0 + acc1) + (acc2 + acc3);
-				for (&idx, rhs_kj) in
-					iter::zip(idx_chunks.remainder(), val_chunks.remainder())
+				match beta {
+					Accum::Replace => {
+						dst[(i0, j)] = alpha * acc0;
+						dst[(i1, j)] = alpha * acc1;
+						dst[(i2, j)] = alpha * acc2;
+						dst[(i3, j)] = alpha * acc3;
+					},
+					Accum::Add => {
+						dst[(i0, j)] += alpha * acc0;
+						dst[(i1, j)] += alpha * acc1;
+						dst[(i2, j)] += alpha * acc2;
+						dst[(i3, j)] += alpha * acc3;
+					},
+				}
+			}
+			i_raw += 4;
+		}
+		while i_raw < m {
+			let i = M.idx(i_raw);
+			for j in N.indices() {
+				let mut acc = zero::<T>();
+				let row_idx = rhs.row_idx_of_col_raw(j);
+				let vals = rhs.val_of_col(j);
+				for (&idx, rhs_kj) in iter::zip(row_idx, vals) {
+					let depth = unsafe { K.unchecked_idx(idx.unbound().zx()) };
+					let col =
+						lhs.col(depth).try_as_col_major().unwrap().as_slice();
+					// SAFETY: `i_raw < m == col.len()`.
+					unsafe {
+						acc += Conj::apply(col.get_unchecked(i_raw))
+							* Conj::apply(rhs_kj);
+					}
+				}
+				match beta {
+					Accum::Replace => dst[(i, j)] = alpha * acc,
+					Accum::Add => dst[(i, j)] += alpha * acc,
+				}
+			}
+			i_raw += 1;
+		}
+	} else {
+		let mut i_raw = 0usize;
+		while i_raw + 4 <= m {
+			let i0 = M.idx(i_raw);
+			let i1 = M.idx(i_raw + 1);
+			let i2 = M.idx(i_raw + 2);
+			let i3 = M.idx(i_raw + 3);
+			for j in N.indices() {
+				let mut acc0 = zero::<T>();
+				let mut acc1 = zero::<T>();
+				let mut acc2 = zero::<T>();
+				let mut acc3 = zero::<T>();
+				let row_idx = rhs.row_idx_of_col_raw(j);
+				let vals = rhs.val_of_col(j);
+				for (&idx, rhs_kj) in iter::zip(row_idx, vals) {
+					let depth = unsafe { K.unchecked_idx(idx.unbound().zx()) };
+					let ref r = Conj::apply(rhs_kj);
+					acc0 += Conj::apply(&lhs[(i0, depth)]) * r;
+					acc1 += Conj::apply(&lhs[(i1, depth)]) * r;
+					acc2 += Conj::apply(&lhs[(i2, depth)]) * r;
+					acc3 += Conj::apply(&lhs[(i3, depth)]) * r;
+				}
+				match beta {
+					Accum::Replace => {
+						dst[(i0, j)] = alpha * acc0;
+						dst[(i1, j)] = alpha * acc1;
+						dst[(i2, j)] = alpha * acc2;
+						dst[(i3, j)] = alpha * acc3;
+					},
+					Accum::Add => {
+						dst[(i0, j)] += alpha * acc0;
+						dst[(i1, j)] += alpha * acc1;
+						dst[(i2, j)] += alpha * acc2;
+						dst[(i3, j)] += alpha * acc3;
+					},
+				}
+			}
+			i_raw += 4;
+		}
+		while i_raw < m {
+			let i = M.idx(i_raw);
+			for j in N.indices() {
+				let mut acc = zero::<T>();
+				for (depth, rhs_kj) in
+					iter::zip(rhs.row_idx_of_col(j), rhs.val_of_col(j))
 				{
-					let depth =
-						unsafe { K.unchecked_idx(idx.unbound().zx()) };
 					acc += Conj::apply(&lhs[(i, depth)]) * Conj::apply(rhs_kj);
 				}
 				match beta {
@@ -628,6 +735,7 @@ fn dense_sparse_csc_matmul<
 					Accum::Add => dst[(i, j)] += alpha * acc,
 				}
 			}
+			i_raw += 1;
 		}
 	}
 }
@@ -698,14 +806,12 @@ mod tests {
 				));
 			}
 		}
-		let csr = SparseRowMat::<usize, f64>::try_new_from_triplets(
-			m, k, &triplets,
-		)
-		.unwrap();
-		let csc = SparseColMat::<usize, f64>::try_new_from_triplets(
-			m, k, &triplets,
-		)
-		.unwrap();
+		let csr =
+			SparseRowMat::<usize, f64>::try_new_from_triplets(m, k, &triplets)
+				.unwrap();
+		let csc =
+			SparseColMat::<usize, f64>::try_new_from_triplets(m, k, &triplets)
+				.unwrap();
 		let dense_a = csr.to_dense();
 
 		for ncols in [1usize, 4, 5, 8] {
@@ -740,9 +846,7 @@ mod tests {
 			);
 			for j in 0..ncols {
 				for i in 0..m {
-					assert!(
-						(y[(i, j)] - 2.0 * expected[(i, j)]).abs() < 1e-11
-					);
+					assert!((y[(i, j)] - 2.0 * expected[(i, j)]).abs() < 1e-11);
 				}
 			}
 
@@ -797,10 +901,141 @@ mod tests {
 			);
 			for j in 0..k {
 				for i in 0..ncols {
-					assert!(
-						(y_ds[(i, j)] - expected_ds[(i, j)]).abs() < 1e-11
-					);
+					assert!((y_ds[(i, j)] - expected_ds[(i, j)]).abs() < 1e-11);
 				}
+			}
+		}
+	}
+
+	#[test]
+	fn test_sparse_dense_summation_order_matches_sequential() {
+		// Cancelling terms where sequential left-to-right summation gives 1.0
+		// while 4-way reassociation ((a0 + a1) + (a2 + a3)) gives 0.0.
+		let triplets = [
+			Triplet::new(0usize, 0usize, 1e16f64),
+			Triplet::new(0, 1, 1e-300),
+			Triplet::new(0, 2, -1e16),
+			Triplet::new(0, 3, 1.0),
+		];
+		let csr =
+			SparseRowMat::<usize, f64>::try_new_from_triplets(1, 4, &triplets)
+				.unwrap();
+		let csc =
+			SparseColMat::<usize, f64>::try_new_from_triplets(1, 4, &triplets)
+				.unwrap();
+
+		// 5 identical columns exercise both the 4-row tiled path and the tail
+		// path.
+		for ncols in [1usize, 2, 3, 4, 5, 6, 7, 8, 9] {
+			let x = Mat::<f64>::from_fn(4, ncols, |_, _| 1.0);
+
+			// CSR * dense (col-major RHS -> lhs.col_stride() == 1 after
+			// transpose)
+			let mut y_csr = Mat::<f64>::zeros(1, ncols);
+			sparse_dense_matmul(
+				y_csr.rb_mut(),
+				Accum::Replace,
+				csr.rb(),
+				x.rb(),
+				1.0,
+				Par::Seq,
+			);
+			for j in 0..ncols {
+				assert!(y_csr[(0, j)].to_bits() == 1.0f64.to_bits());
+			}
+
+			// CSR * dense with non-unit-stride RHS view
+			let xt = x.transpose().to_owned();
+			let mut y_csr_strided = Mat::<f64>::zeros(1, ncols);
+			sparse_dense_matmul(
+				y_csr_strided.rb_mut(),
+				Accum::Replace,
+				csr.rb(),
+				xt.transpose(),
+				1.0,
+				Par::Seq,
+			);
+			for j in 0..ncols {
+				assert!(y_csr_strided[(0, j)].to_bits() == 1.0f64.to_bits());
+			}
+
+			// CSC * dense (unit-stride and non-unit-stride RHS)
+			let mut y_csc = Mat::<f64>::zeros(1, ncols);
+			sparse_dense_matmul(
+				y_csc.rb_mut(),
+				Accum::Replace,
+				csc.rb(),
+				x.rb(),
+				1.0,
+				Par::Seq,
+			);
+			for j in 0..ncols {
+				assert!(y_csc[(0, j)].to_bits() == 1.0f64.to_bits());
+			}
+
+			// Dense * CSC (both col-major and strided LHS)
+			let csc_t = SparseColMat::<usize, f64>::try_new_from_triplets(
+				4,
+				1,
+				&[
+					Triplet::new(0, 0, 1e16f64),
+					Triplet::new(1, 0, 1e-300),
+					Triplet::new(2, 0, -1e16),
+					Triplet::new(3, 0, 1.0),
+				],
+			)
+			.unwrap();
+			let lhs_cm = Mat::<f64>::from_fn(ncols, 4, |_, _| 1.0);
+			let mut y_ds = Mat::<f64>::zeros(ncols, 1);
+			dense_sparse_matmul(
+				y_ds.rb_mut(),
+				Accum::Replace,
+				lhs_cm.rb(),
+				csc_t.rb(),
+				1.0,
+				Par::Seq,
+			);
+			for i in 0..ncols {
+				assert!(y_ds[(i, 0)].to_bits() == 1.0f64.to_bits());
+			}
+
+			// Row-major LHS (col_stride == 1)
+			let lhs_t_owned = lhs_cm.transpose().to_owned();
+			let mut y_ds_rm = Mat::<f64>::zeros(ncols, 1);
+			dense_sparse_matmul(
+				y_ds_rm.rb_mut(),
+				Accum::Replace,
+				lhs_t_owned.transpose(),
+				csc_t.rb(),
+				1.0,
+				Par::Seq,
+			);
+			for i in 0..ncols {
+				assert!(y_ds_rm[(i, 0)].to_bits() == 1.0f64.to_bits());
+			}
+
+			// Strided LHS (row_stride == 2, col_stride > 1)
+			let big = Mat::<f64>::from_fn(ncols * 2, 8, |_, _| 1.0);
+			let lhs_strided = unsafe {
+				MatRef::from_raw_parts(
+					big.as_ptr(),
+					ncols,
+					4,
+					2 * big.row_stride(),
+					2 * big.col_stride(),
+				)
+			};
+			let mut y_ds_strided = Mat::<f64>::zeros(ncols, 1);
+			dense_sparse_matmul(
+				y_ds_strided.rb_mut(),
+				Accum::Replace,
+				lhs_strided,
+				csc_t.rb(),
+				1.0,
+				Par::Seq,
+			);
+			for i in 0..ncols {
+				assert!(y_ds_strided[(i, 0)].to_bits() == 1.0f64.to_bits());
 			}
 		}
 	}
